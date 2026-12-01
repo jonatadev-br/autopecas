@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Instalar Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: codigo/go.mod
           cache-dependency-path: codigo/go.sum
