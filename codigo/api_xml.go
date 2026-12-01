@@ -449,6 +449,8 @@ func defaultImportOptions() importOptions {
 	}
 }
 
+var errEntidadeXML = fmt.Errorf("arquivo recusado: XML com definicao de entidade (<!ENTITY)")
+
 func readUpload(r *http.Request) ([]byte, string, error) {
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		return nil, "", err
@@ -462,7 +464,13 @@ func readUpload(r *http.Request) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return toUTF8(data), hdr.Filename, nil
+	data = toUTF8(data)
+	// NF-e de fornecedor nao usa entidade propria. Se vier <!ENTITY, e' tentativa
+	// de expansao (billion laughs) ou arquivo estranho: recusa antes de parsear.
+	if bytes.Contains(bytes.ToUpper(data), []byte("<!ENTITY")) {
+		return nil, "", errEntidadeXML
+	}
+	return data, hdr.Filename, nil
 }
 
 func (a *App) handleAnalyzeXML(w http.ResponseWriter, r *http.Request) {

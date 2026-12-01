@@ -20,6 +20,7 @@ package main
 // A senha nunca volta pela API: so o booleano "senha_definida".
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -29,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -129,9 +131,91 @@ func (g *gerenciadorSessoes) quantidade() int {
 
 // ---------------- senha ----------------
 
+// hashSenha e o formato ANTIGO (SHA-256 com sal). Continua existindo apenas para
+// validar senhas gravadas antes da versao com PBKDF2 e para a migracao.
 func hashSenha(salt, senha string) string {
 	h := sha256.Sum256([]byte(salt + "\x00" + senha))
 	return hex.EncodeToString(h[:])
+}
+
+// PBKDF2-HMAC-SHA256 (RFC 8018) sem dependencia externa: o projeto e' um binario
+// unico e nao queremos biblioteca nova para isso.
+const (
+	iteracoesPBKDF2 = 210000
+	prefixoPBKDF2   = "pbkdf2$"
+	tamChavePBKDF2  = 32
+)
+
+func pbkdf2SHA256(senha, salt []byte, iter, tam int) []byte {
+	mac := hmac.New(sha256.New, senha)
+	tamHash := mac.Size()
+	blocos := (tam + tamHash - 1) / tamHash
+	dk := make([]byte, 0, blocos*tamHash)
+	buf := make([]byte, 4)
+	for bloco := 1; bloco <= blocos; bloco++ {
+		mac.Reset()
+		mac.Write(salt)
+		buf[0] = byte(bloco >> 24)
+		buf[1] = byte(bloco >> 16)
+		buf[2] = byte(bloco >> 8)
+		buf[3] = byte(bloco)
+		mac.Write(buf)
+		u := mac.Sum(nil)
+		t := make([]byte, len(u))
+		copy(t, u)
+		for n := 2; n <= iter; n++ {
+			mac.Reset()
+			mac.Write(u)
+			u = mac.Sum(u[:0])
+			for i := range t {
+				t[i] ^= u[i]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:tam]
+}
+
+// hashSenhaForte gera "pbkdf2$<iteracoes>$<sal>$<hex>".
+func hashSenhaForte(salt, senha string) string {
+	dk := pbkdf2SHA256([]byte(senha), []byte(salt), iteracoesPBKDF2, tamChavePBKDF2)
+	return fmt.Sprintf("%s%d$%s$%s", prefixoPBKDF2, iteracoesPBKDF2, salt, hex.EncodeToString(dk))
+}
+
+// confereHashSenha aceita o formato novo e o antigo (para nao trancar quem ja
+// tinha senha gravada). Comparacao sempre em tempo constante.
+func confereHashSenha(salt, senha, guardado string) bool {
+	if strings.HasPrefix(guardado, prefixoPBKDF2) {
+		partes := strings.Split(guardado, "$")
+		if len(partes) != 4 {
+			return false
+		}
+		iter, err := strconv.Atoi(partes[1])
+		if err != nil || iter < 1000 || iter > 5000000 {
+			return false
+		}
+		esperado, err := hex.DecodeString(partes[3])
+		if err != nil {
+			return false
+		}
+		dk := pbkdf2SHA256([]byte(senha), []byte(partes[2]), iter, len(esperado))
+		return subtle.ConstantTimeCompare(dk, esperado) == 1
+	}
+	return subtle.ConstantTimeCompare([]byte(hashSenha(salt, senha)), []byte(guardado)) == 1
+}
+
+// migrarSenhaParaPBKDF2 reescreve a senha gravada no formato novo depois de um
+// login correto. O usuario nao sente nada; o banco deixa de guardar SHA-256 puro.
+func (a *App) migrarSenhaParaPBKDF2(senha string) {
+	if a.senhaHash == "" || strings.HasPrefix(a.senhaHash, prefixoPBKDF2) {
+		return
+	}
+	if !confereHashSenha(a.senhaSalt, senha, a.senhaHash) {
+		return
+	}
+	novo := hashSenhaForte(a.senhaSalt, senha)
+	a.db.SetSetting("senha_rede_hash", novo)
+	a.senhaHash = novo
 }
 
 func novoSalt() string {
@@ -158,7 +242,7 @@ func (a *App) confereSenha(senha string) bool {
 		}
 	}
 	if a.senhaHash != "" {
-		if subtle.ConstantTimeCompare([]byte(hashSenha(a.senhaSalt, senha)), []byte(a.senhaHash)) == 1 {
+		if confereHashSenha(a.senhaSalt, senha, a.senhaHash) {
 			return true
 		}
 	}
@@ -382,6 +466,7 @@ func (a *App) handleEntrar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.limparFalhas(ip)
+	a.migrarSenhaParaPBKDF2(strings.TrimSpace(in.Senha))
 	tk := a.sessoesProntas().criar()
 	a.gravarCookieSessao(w, r, tk)
 	writeJSON(w, 200, map[string]any{"ok": true, "modo": a.modoAcesso(), "senha_necessaria": true,
@@ -508,10 +593,11 @@ func (a *App) handleRedeAplicar(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		salt := novoSalt()
+		hash := hashSenhaForte(salt, strings.TrimSpace(in.Senha))
 		a.db.SetSetting("senha_rede_salt", salt)
-		a.db.SetSetting("senha_rede_hash", hashSenha(salt, strings.TrimSpace(in.Senha)))
+		a.db.SetSetting("senha_rede_hash", hash)
 		a.senhaSalt = salt
-		a.senhaHash = hashSenha(salt, strings.TrimSpace(in.Senha))
+		a.senhaHash = hash
 		// 1.0.10: senha nova derruba as sessoes antigas (o celular que estava
 		// logado com a senha velha cai). A sessao deste computador e' recriada
 		// logo abaixo, entao ninguem perde o que esta fazendo.

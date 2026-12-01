@@ -130,9 +130,27 @@ func exigeCabecalho(m string) bool {
 	return false
 }
 
+// cabecalhosSeguros: a interface e' uma pagina embutida, sem CDN e sem inline
+// obrigatorio, entao da para negar tudo que nao vem do proprio sistema. Isso
+// reduz o estrago de qualquer HTML injetado (observacao de peca, nome de
+// fornecedor) e impede o navegador de adivinhar tipos de arquivo.
+func cabecalhosSeguros(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; "+
+		"style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "+
+		"connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "+
+		"frame-ancestors 'none'")
+}
+
 // comSeguranca aplica as travas do item 7 nas rotas /api/.
 func (a *App) comSeguranca(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cabecalhosSeguros(w)
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
